@@ -1,0 +1,6 @@
+{
+  "name": "Turnly",
+  "description": "Turnly — Get your time back. Real-time multi-queue campus management system for college students and counter staff.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

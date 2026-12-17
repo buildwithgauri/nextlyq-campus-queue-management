@@ -1,0 +1,747 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Primitive Helpers (Phase 3)
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email.lower() == 'gauribhavar555@gmail.com' ||
+        exists(/databases/$(database)/documents/superAdmins/$(request.auth.uid))
+      );
+    }
+
+    function staffMemberDoc() {
+      return get(/databases/$(database)/documents/staffMembers/$(request.auth.uid));
+    }
+
+    function isStaffMember() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/staffMembers/$(request.auth.uid))
+        && staffMemberDoc().data.active == true
+        && staffMemberDoc().data.role == 'staff';
+    }
+
+    function isAssignedStaff(serviceId) {
+      return isStaffMember() && (serviceId in staffMemberDoc().data.serviceIds);
+    }
+
+    function emailToKey(email) {
+      return email.lower().replace('[^a-z0-9_\\-]', '_');
+    }
+
+    function isValidNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Phase 2 / Pillar 2)
+    // -------------------------------------------------------------------------
+    function isValidGlobalSettings(data) {
+      return data.keys().hasAll([
+        'maxActiveTokens', 'graceMinutes', 'returningRatio',
+        'carryOverExpireDays', 'correctionWindowDays', 'noShowWeeklyLimit',
+        'noShowBlockHours', 'historyRetentionDays', 'joinCutoffMinutesBeforeClose',
+        'updatedAt', 'updatedBy'
+      ])
+      && data.keys().hasOnly([
+        'maxActiveTokens', 'graceMinutes', 'returningRatio',
+        'carryOverExpireDays', 'correctionWindowDays', 'noShowWeeklyLimit',
+        'noShowBlockHours', 'historyRetentionDays', 'joinCutoffMinutesBeforeClose',
+        'updatedAt', 'updatedBy'
+      ])
+      && data.maxActiveTokens is int && data.maxActiveTokens >= 1 && data.maxActiveTokens <= 5
+      && data.graceMinutes is int && data.graceMinutes >= 1 && data.graceMinutes <= 30
+      && data.returningRatio is int && data.returningRatio >= 1 && data.returningRatio <= 10
+      && data.carryOverExpireDays is int && data.carryOverExpireDays >= 1 && data.carryOverExpireDays <= 14
+      && data.correctionWindowDays is int && data.correctionWindowDays >= 1 && data.correctionWindowDays <= 14
+      && data.noShowWeeklyLimit is int && data.noShowWeeklyLimit >= 1 && data.noShowWeeklyLimit <= 10
+      && data.noShowBlockHours is int && data.noShowBlockHours >= 1 && data.noShowBlockHours <= 168
+      && data.historyRetentionDays is int && data.historyRetentionDays >= 7 && data.historyRetentionDays <= 365
+      && data.joinCutoffMinutesBeforeClose is int && data.joinCutoffMinutesBeforeClose >= 0 && data.joinCutoffMinutesBeforeClose <= 60
+      && data.updatedAt is timestamp && data.updatedAt == request.time
+      && isValidNonEmptyString(data.updatedBy, 1, 128);
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'rollNumber', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'rollNumber', 'role', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && isValidNonEmptyString(data.name, 2, 80)
+        && isValidNonEmptyString(data.email, 3, 120)
+        && isValidNonEmptyString(data.rollNumber, 2, 30)
+        && data.rollNumber.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.role == 'student'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidStudentLimitState(data, uid) {
+      return data.keys().hasAll(['uid', 'activeServiceIds', 'weeklyNoShowCount', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'activeServiceIds', 'weeklyNoShowCount',
+          'noShowWindowStart', 'blockedUntil', 'lastJoinAt', 'lastCancelAt',
+          'lastJoinedTokenId', 'lastCancelledTokenId', 'updatedAt'
+        ])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && data.activeServiceIds is list
+        && data.activeServiceIds.size() <= 5
+        && (data.activeServiceIds.size() == 0 || data.activeServiceIds[0] is string)
+        && data.weeklyNoShowCount is int && data.weeklyNoShowCount >= 0 && data.weeklyNoShowCount <= 20
+        && (!('noShowWindowStart' in data) || data.noShowWindowStart == null || data.noShowWindowStart is timestamp)
+        && (!('blockedUntil' in data) || data.blockedUntil == null || data.blockedUntil is timestamp)
+        && (!('lastJoinAt' in data) || data.lastJoinAt == null || data.lastJoinAt is timestamp)
+        && (!('lastCancelAt' in data) || data.lastCancelAt == null || data.lastCancelAt is timestamp)
+        && (!('lastJoinedTokenId' in data) || isValidOptionalString(data.lastJoinedTokenId, 128))
+        && (!('lastCancelledTokenId' in data) || isValidOptionalString(data.lastCancelledTokenId, 128))
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidStaffInvite(data, inviteKey) {
+      return data.keys().hasAll(['inviteKey', 'email', 'name', 'serviceIds', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['inviteKey', 'email', 'name', 'serviceIds', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.inviteKey == inviteKey
+        && isValidId(data.inviteKey)
+        && isValidNonEmptyString(data.email, 3, 120)
+        && isValidNonEmptyString(data.name, 2, 80)
+        && data.serviceIds is list
+        && data.serviceIds.size() >= 1 && data.serviceIds.size() <= 20
+        && data.serviceIds[0] is string
+        && data.active is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidStaffMember(data, staffUid) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'serviceIds', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'serviceIds', 'active', 'createdAt', 'updatedAt'])
+        && data.uid == staffUid
+        && isValidId(data.uid)
+        && isValidNonEmptyString(data.email, 3, 120)
+        && isValidNonEmptyString(data.name, 2, 80)
+        && data.role in ['staff', 'super_admin']
+        && data.serviceIds is list
+        && data.serviceIds.size() <= 20
+        && (data.serviceIds.size() == 0 || data.serviceIds[0] is string)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidCampusService(data, serviceId) {
+      return data.keys().hasAll([
+        'id', 'name', 'department', 'counterName', 'tokenPrefix', 'status',
+        'defaultServiceMinutes', 'medianServiceMinutes', 'returningMedianMinutes',
+        'recentDurations', 'returningDurations', 'closingTime', 'deadline',
+        'checklist', 'completedToday', 'cancelledToday', 'noShowToday',
+        'hourlyCounts', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'name', 'department', 'counterName', 'tokenPrefix', 'status',
+        'defaultServiceMinutes', 'medianServiceMinutes', 'returningMedianMinutes',
+        'recentDurations', 'returningDurations', 'closingTime', 'deadline',
+        'checklist', 'completedToday', 'cancelledToday', 'noShowToday',
+        'hourlyCounts', 'createdAt', 'updatedAt'
+      ])
+      && data.id == serviceId
+      && isValidId(data.id)
+      && isValidNonEmptyString(data.name, 2, 80)
+      && isValidNonEmptyString(data.department, 2, 80)
+      && isValidNonEmptyString(data.counterName, 1, 60)
+      && data.tokenPrefix is string && data.tokenPrefix.matches('^[A-Z]{1,3}$')
+      && data.status in ['open', 'paused', 'closed']
+      && data.defaultServiceMinutes is number && data.defaultServiceMinutes >= 1 && data.defaultServiceMinutes <= 120
+      && data.medianServiceMinutes is number && data.medianServiceMinutes >= 1 && data.medianServiceMinutes <= 120
+      && data.returningMedianMinutes is number && data.returningMedianMinutes >= 1 && data.returningMedianMinutes <= 120
+      && data.recentDurations is list && data.recentDurations.size() <= 20
+      && (data.recentDurations.size() == 0 || data.recentDurations[0] is number)
+      && data.returningDurations is list && data.returningDurations.size() <= 20
+      && (data.returningDurations.size() == 0 || data.returningDurations[0] is number)
+      && data.closingTime is string && data.closingTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+      && data.deadline is string && data.deadline.size() <= 60
+      && data.checklist is list && data.checklist.size() <= 10
+      && (data.checklist.size() == 0 || data.checklist[0] is string)
+      && data.completedToday is int && data.completedToday >= 0
+      && data.cancelledToday is int && data.cancelledToday >= 0
+      && data.noShowToday is int && data.noShowToday >= 0
+      && data.hourlyCounts is list && data.hourlyCounts.size() == 24
+      && data.hourlyCounts[0] is int
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidServiceCounter(data, serviceId) {
+      return data.keys().hasAll(['serviceId', 'nextSeq', 'regularSinceReturning', 'updatedAt'])
+        && data.keys().hasOnly([
+          'serviceId', 'nextSeq', 'currentTokenId', 'currentTokenNumber',
+          'regularSinceReturning', 'updatedAt'
+        ])
+        && data.serviceId == serviceId
+        && isValidId(data.serviceId)
+        && data.nextSeq is int && data.nextSeq >= 1
+        && (!('currentTokenId' in data) || isValidOptionalString(data.currentTokenId, 128))
+        && (!('currentTokenNumber' in data) || isValidOptionalString(data.currentTokenNumber, 16))
+        && data.regularSinceReturning is int && data.regularSinceReturning >= 0 && data.regularSinceReturning <= 10
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidQueueSlot(data, serviceId, slotId) {
+      return data.keys().hasAll([
+        'tokenId', 'serviceId', 'tokenNumber', 'seqNumber', 'status',
+        'lane', 'isCarriedOver', 'priorityOrder', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'tokenId', 'serviceId', 'tokenNumber', 'seqNumber', 'status',
+        'lane', 'isCarriedOver', 'priorityOrder', 'calledAt', 'updatedAt'
+      ])
+      && data.tokenId == slotId
+      && isValidId(data.tokenId)
+      && data.serviceId == serviceId
+      && isValidId(data.serviceId)
+      && isValidNonEmptyString(data.tokenNumber, 2, 16)
+      && data.seqNumber is int && data.seqNumber >= 1
+      && data.status in ['Waiting', 'Called', 'Completed', 'Cancelled', 'No-show', 'Carried-over', 'On hold', 'Returning']
+      && data.lane in ['regular', 'returning']
+      && data.isCarriedOver is bool
+      && data.priorityOrder is number
+      && (!('calledAt' in data) || data.calledAt == null || data.calledAt is timestamp)
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidQueueToken(data, tokenId) {
+      return data.keys().hasAll([
+        'tokenId', 'serviceId', 'serviceName', 'tokenNumber', 'seqNumber',
+        'studentUid', 'studentName', 'studentRollNo', 'isWalkIn', 'status',
+        'lane', 'isCarriedOver', 'originalJoinDate', 'priorityOrder',
+        'deferUsed', 'sendBackCount', 'checklistConfirmed', 'skippedOnce',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'tokenId', 'serviceId', 'serviceName', 'tokenNumber', 'seqNumber',
+        'studentUid', 'studentName', 'studentRollNo', 'isWalkIn', 'status',
+        'lane', 'isCarriedOver', 'originalJoinDate', 'carriedOverFromDate',
+        'carryOverExpiresAt', 'priorityOrder', 'deferUsed', 'sendBackCount',
+        'correctionReason', 'correctionNote', 'correctionDeadline',
+        'checklistConfirmed', 'calledAt', 'completedAt', 'skippedOnce',
+        'recallUntil', 'conflictVerifiedTokenId', 'createdAt', 'updatedAt'
+      ])
+      && data.tokenId == tokenId
+      && isValidId(data.tokenId)
+      && isValidId(data.serviceId)
+      && isValidNonEmptyString(data.serviceName, 2, 80)
+      && isValidNonEmptyString(data.tokenNumber, 2, 16)
+      && data.seqNumber is int && data.seqNumber >= 1
+      && isValidId(data.studentUid)
+      && isValidNonEmptyString(data.studentName, 1, 80)
+      && isValidNonEmptyString(data.studentRollNo, 1, 30)
+      && data.isWalkIn is bool
+      && data.status in ['Waiting', 'Called', 'Completed', 'Cancelled', 'No-show', 'Carried-over', 'On hold', 'Returning']
+      && data.lane in ['regular', 'returning']
+      && data.isCarriedOver is bool
+      && isValidNonEmptyString(data.originalJoinDate, 8, 16)
+      && (!('carriedOverFromDate' in data) || isValidOptionalString(data.carriedOverFromDate, 16))
+      && (!('carryOverExpiresAt' in data) || data.carryOverExpiresAt == null || data.carryOverExpiresAt is timestamp)
+      && data.priorityOrder is number
+      && data.deferUsed is bool
+      && data.sendBackCount is int && data.sendBackCount >= 0 && data.sendBackCount <= 2
+      && (!('correctionReason' in data) || isValidOptionalString(data.correctionReason, 60))
+      && (!('correctionNote' in data) || isValidOptionalString(data.correctionNote, 240))
+      && (!('correctionDeadline' in data) || data.correctionDeadline == null || data.correctionDeadline is timestamp)
+      && data.checklistConfirmed is bool
+      && (!('calledAt' in data) || data.calledAt == null || data.calledAt is timestamp)
+      && (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp)
+      && data.skippedOnce is bool
+      && (!('recallUntil' in data) || data.recallUntil == null || data.recallUntil is timestamp)
+      && (!('conflictVerifiedTokenId' in data) || isValidOptionalString(data.conflictVerifiedTokenId, 128))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidNotification(data, notifId) {
+      return data.keys().hasAll(['id', 'recipientUid', 'tokenId', 'serviceId', 'type', 'title', 'message', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientUid', 'tokenId', 'serviceId', 'type', 'title', 'message', 'read', 'createdAt'])
+        && data.id == notifId
+        && isValidId(data.id)
+        && isValidId(data.recipientUid)
+        && isValidNonEmptyString(data.tokenId, 1, 128)
+        && isValidId(data.serviceId)
+        && data.type in ['approaching', 'called', 'estimate_change', 'queue_status', 'carry_over', 'on_hold', 'expiring', 'info']
+        && isValidNonEmptyString(data.title, 1, 80)
+        && isValidNonEmptyString(data.message, 1, 240)
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'serviceId', 'reason', 'details', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'serviceId', 'targetId', 'reason', 'details', 'createdAt'])
+        && data.id == logId
+        && isValidId(data.id)
+        && data.actorUid == request.auth.uid
+        && isValidId(data.actorUid)
+        && isValidNonEmptyString(data.actorName, 1, 80)
+        && data.actorRole in ['staff', 'super_admin']
+        && isValidNonEmptyString(data.action, 2, 60)
+        && isValidNonEmptyString(data.serviceId, 1, 64)
+        && (!('targetId' in data) || isValidOptionalString(data.targetId, 128))
+        && isValidNonEmptyString(data.reason, 1, 240)
+        && isValidNonEmptyString(data.details, 1, 240)
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidStaffUndo(data, serviceId) {
+      return data.keys().hasAll([
+        'serviceId', 'actionType', 'tokenId', 'prevTokenStatus',
+        'prevLane', 'prevPriorityOrder', 'prevRegularSinceReturning', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'serviceId', 'actionType', 'tokenId', 'prevTokenStatus',
+        'prevLane', 'prevPriorityOrder', 'prevCounterTokenId',
+        'prevCounterTokenNumber', 'prevRegularSinceReturning', 'createdAt'
+      ])
+      && data.serviceId == serviceId
+      && isValidId(data.serviceId)
+      && isValidNonEmptyString(data.actionType, 2, 40)
+      && isValidId(data.tokenId)
+      && isValidNonEmptyString(data.prevTokenStatus, 2, 32)
+      && data.prevLane in ['regular', 'returning']
+      && data.prevPriorityOrder is number
+      && (!('prevCounterTokenId' in data) || isValidOptionalString(data.prevCounterTokenId, 128))
+      && (!('prevCounterTokenNumber' in data) || isValidOptionalString(data.prevCounterTokenNumber, 16))
+      && data.prevRegularSinceReturning is int && data.prevRegularSinceReturning >= 0
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // Startup SDK connectivity check (zero data exposed)
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Global Campus Settings
+    match /appSettings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId);
+      allow list: if false;
+      allow create, update: if isSuperAdmin() && isValidId(settingId) && isValidGlobalSettings(incoming());
+      allow delete: if false;
+    }
+
+    // Super-admin bootstrap directory (database-seeded only)
+    match /superAdmins/{uid} {
+      allow get: if isOwner(uid) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Private Student PII Profile (isolated from staff & other students)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().role == existing().role
+        && (
+          isSuperAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rollNumber', 'updatedAt']))
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    // Non-PII Student Queue Limits & Rate Limit Tracking
+    match /studentLimits/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin() || isStaffMember());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId)
+        && (isOwner(userId) || isSuperAdmin())
+        && isValidStudentLimitState(incoming(), userId)
+        && (isSuperAdmin() || (incoming().activeServiceIds.size() == 0 && incoming().weeklyNoShowCount == 0));
+      allow update: if isValidId(userId)
+        && isValidStudentLimitState(incoming(), userId)
+        && incoming().uid == existing().uid
+        && (
+          isSuperAdmin() ||
+          (
+            isStaffMember() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeServiceIds', 'weeklyNoShowCount', 'noShowWindowStart', 'blockedUntil', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOwner(userId) && (
+              // Student join action: adds 1 serviceId atomically with token creation, enforces rate-limit & not blocked
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['activeServiceIds', 'lastJoinAt', 'lastJoinedTokenId', 'updatedAt'])
+                && incoming().lastJoinAt == request.time
+                && incoming().activeServiceIds.size() == existing().activeServiceIds.size() + 1
+                && 'lastJoinedTokenId' in incoming() && isValidId(incoming().lastJoinedTokenId)
+                && !exists(/databases/$(database)/documents/tokens/$(incoming().lastJoinedTokenId))
+                && existsAfter(/databases/$(database)/documents/tokens/$(incoming().lastJoinedTokenId))
+                && getAfter(/databases/$(database)/documents/tokens/$(incoming().lastJoinedTokenId)).data.studentUid == request.auth.uid
+                && (!('blockedUntil' in existing()) || existing().blockedUntil == null || request.time >= existing().blockedUntil)
+                && (!('lastJoinAt' in existing()) || existing().lastJoinAt == null || request.time >= existing().lastJoinAt + duration.value(3, 's'))
+              ) ||
+              // Student cancel action: removes 1 serviceId atomically with token cancellation
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['activeServiceIds', 'lastCancelAt', 'lastCancelledTokenId', 'updatedAt'])
+                && incoming().lastCancelAt == request.time
+                && incoming().activeServiceIds.size() + 1 == existing().activeServiceIds.size()
+                && 'lastCancelledTokenId' in incoming() && isValidId(incoming().lastCancelledTokenId)
+                && exists(/databases/$(database)/documents/tokens/$(incoming().lastCancelledTokenId))
+                && get(/databases/$(database)/documents/tokens/$(incoming().lastCancelledTokenId)).data.studentUid == request.auth.uid
+                && get(/databases/$(database)/documents/tokens/$(incoming().lastCancelledTokenId)).data.status != 'Cancelled'
+                && getAfter(/databases/$(database)/documents/tokens/$(incoming().lastCancelledTokenId)).data.status == 'Cancelled'
+                && !(get(/databases/$(database)/documents/tokens/$(incoming().lastCancelledTokenId)).data.serviceId in incoming().activeServiceIds)
+                && (!('lastCancelAt' in existing()) || existing().lastCancelAt == null || request.time >= existing().lastCancelAt + duration.value(3, 's'))
+              )
+            )
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    // Staff Invites (Super-admin creates; invited staff reads own invite to activate)
+    match /staffInvites/{inviteKey} {
+      allow get: if isValidId(inviteKey) && (
+        isSuperAdmin() ||
+        (isVerifiedUser() && emailToKey(request.auth.token.email) == inviteKey)
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin()
+        && isValidId(inviteKey)
+        && isValidStaffInvite(incoming(), inviteKey)
+        && incoming().createdAt == request.time;
+      allow update: if isSuperAdmin()
+        && isValidId(inviteKey)
+        && isValidStaffInvite(incoming(), inviteKey)
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && isValidId(inviteKey);
+    }
+
+    // Staff & Super-Admin Role Bindings
+    match /staffMembers/{staffUid} {
+      allow get: if isValidId(staffUid) && (isOwner(staffUid) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(staffUid)
+        && isValidStaffMember(incoming(), staffUid)
+        && incoming().createdAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            isOwner(staffUid)
+            && incoming().role == 'staff'
+            && incoming().active == true
+            && exists(/databases/$(database)/documents/staffInvites/$(emailToKey(request.auth.token.email)))
+            && get(/databases/$(database)/documents/staffInvites/$(emailToKey(request.auth.token.email))).data.active == true
+            && incoming().serviceIds == get(/databases/$(database)/documents/staffInvites/$(emailToKey(request.auth.token.email))).data.serviceIds
+          )
+        );
+      allow update: if isValidId(staffUid)
+        && isValidStaffMember(incoming(), staffUid)
+        && incoming().createdAt == existing().createdAt
+        && (
+          isSuperAdmin() ||
+          (
+            isOwner(staffUid)
+            && incoming().role == 'staff'
+            && incoming().active == true
+            && exists(/databases/$(database)/documents/staffInvites/$(emailToKey(request.auth.token.email)))
+            && get(/databases/$(database)/documents/staffInvites/$(emailToKey(request.auth.token.email))).data.active == true
+            && incoming().serviceIds == get(/databases/$(database)/documents/staffInvites/$(emailToKey(request.auth.token.email))).data.serviceIds
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(staffUid);
+    }
+
+    // Campus Services (Public catalog; only staff/super-admin can mutate)
+    match /services/{serviceId} {
+      allow get: if isSignedIn() && isValidId(serviceId);
+      allow list: if isSignedIn();
+      allow create: if isSuperAdmin()
+        && isValidId(serviceId)
+        && isValidCampusService(incoming(), serviceId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(serviceId)
+        && isValidCampusService(incoming(), serviceId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().id == existing().id
+        && (
+          isSuperAdmin() ||
+          (
+            isAssignedStaff(serviceId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'department', 'counterName', 'tokenPrefix', 'status',
+              'defaultServiceMinutes', 'medianServiceMinutes', 'returningMedianMinutes',
+              'recentDurations', 'returningDurations', 'closingTime', 'deadline',
+              'checklist', 'completedToday', 'cancelledToday', 'noShowToday',
+              'hourlyCounts', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(serviceId);
+
+      // Anonymous Queue Slots (Zero PII; live position & wait calculation)
+      match /slots/{slotId} {
+        allow get: if isSignedIn() && isValidId(serviceId) && isValidId(slotId);
+        allow list: if isSignedIn();
+        allow create: if isValidId(serviceId)
+          && isValidId(slotId)
+          && isValidQueueSlot(incoming(), serviceId, slotId)
+          && (
+            isSuperAdmin() ||
+            isAssignedStaff(serviceId) ||
+            (
+              isVerifiedUser()
+              && existsAfter(/databases/$(database)/documents/tokens/$(slotId))
+              && getAfter(/databases/$(database)/documents/tokens/$(slotId)).data.studentUid == request.auth.uid
+              && incoming().status == 'Waiting'
+              && incoming().lane == 'regular'
+              && incoming().isCarriedOver == false
+            )
+          );
+        allow update: if isValidId(serviceId)
+          && isValidId(slotId)
+          && isValidQueueSlot(incoming(), serviceId, slotId)
+          && incoming().tokenId == existing().tokenId
+          && incoming().serviceId == existing().serviceId
+          && (
+            isSuperAdmin() ||
+            isAssignedStaff(serviceId) ||
+            (
+              isVerifiedUser()
+              && get(/databases/$(database)/documents/tokens/$(slotId)).data.studentUid == request.auth.uid
+              && getAfter(/databases/$(database)/documents/tokens/$(slotId)).data.status == incoming().status
+              && getAfter(/databases/$(database)/documents/tokens/$(slotId)).data.priorityOrder == incoming().priorityOrder
+              && getAfter(/databases/$(database)/documents/tokens/$(slotId)).data.lane == incoming().lane
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'lane', 'isCarriedOver', 'priorityOrder', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isSuperAdmin() && isValidId(serviceId) && isValidId(slotId);
+      }
+    }
+
+    // Service Sequence Counters (Zero PII)
+    match /serviceCounters/{serviceId} {
+      allow get: if isSignedIn() && isValidId(serviceId);
+      allow list: if isSignedIn();
+      allow create: if isSuperAdmin()
+        && isValidId(serviceId)
+        && isValidServiceCounter(incoming(), serviceId);
+      allow update: if isValidId(serviceId)
+        && isValidServiceCounter(incoming(), serviceId)
+        && incoming().serviceId == existing().serviceId
+        && (
+          isSuperAdmin() ||
+          isAssignedStaff(serviceId) ||
+          (
+            isVerifiedUser()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['nextSeq', 'updatedAt'])
+            && incoming().nextSeq == existing().nextSeq + 1
+            && existsAfter(/databases/$(database)/documents/tokens/$(serviceId + '_' + string(existing().nextSeq)))
+            && getAfter(/databases/$(database)/documents/tokens/$(serviceId + '_' + string(existing().nextSeq))).data.studentUid == request.auth.uid
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(serviceId);
+    }
+
+    // Queue Tokens (Strictly isolated to Owner Student, Assigned Staff, or Super-Admin)
+    match /tokens/{tokenId} {
+      allow get: if isVerifiedUser()
+        && isValidId(tokenId)
+        && (
+          existing().studentUid == request.auth.uid ||
+          isSuperAdmin() ||
+          isAssignedStaff(existing().serviceId)
+        );
+      allow list: if isVerifiedUser()
+        && (
+          existing().studentUid == request.auth.uid ||
+          isSuperAdmin() ||
+          isAssignedStaff(existing().serviceId)
+        );
+      allow create: if isValidId(tokenId)
+        && isValidQueueToken(incoming(), tokenId)
+        && incoming().createdAt == request.time
+        && (
+          exists(/databases/$(database)/documents/services/$(incoming().serviceId)) ||
+          existsAfter(/databases/$(database)/documents/services/$(incoming().serviceId))
+        )
+        && (
+          isSuperAdmin() ||
+          (isAssignedStaff(incoming().serviceId) && incoming().isWalkIn == true && incoming().studentUid == 'walkin') ||
+          (
+            isVerifiedUser()
+            && incoming().studentUid == request.auth.uid
+            && incoming().isWalkIn == false
+            && incoming().status == 'Waiting'
+            && incoming().lane == 'regular'
+            && incoming().isCarriedOver == false
+            && incoming().deferUsed == false
+            && incoming().sendBackCount == 0
+            && incoming().checklistConfirmed == true
+            && get(/databases/$(database)/documents/services/$(incoming().serviceId)).data.status == 'open'
+            && !(incoming().serviceId in get(/databases/$(database)/documents/studentLimits/$(request.auth.uid)).data.activeServiceIds)
+            && get(/databases/$(database)/documents/studentLimits/$(request.auth.uid)).data.activeServiceIds.size()
+               < get(/databases/$(database)/documents/appSettings/global).data.maxActiveTokens
+            && getAfter(/databases/$(database)/documents/studentLimits/$(request.auth.uid)).data.activeServiceIds.size()
+               == get(/databases/$(database)/documents/studentLimits/$(request.auth.uid)).data.activeServiceIds.size() + 1
+            && (incoming().serviceId in getAfter(/databases/$(database)/documents/studentLimits/$(request.auth.uid)).data.activeServiceIds)
+          )
+        );
+      allow update: if isValidId(tokenId)
+        && isValidQueueToken(incoming(), tokenId)
+        && incoming().tokenId == existing().tokenId
+        && incoming().serviceId == existing().serviceId
+        && incoming().studentUid == existing().studentUid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isSuperAdmin() ||
+          isAssignedStaff(existing().serviceId) ||
+          (
+            isVerifiedUser()
+            && existing().studentUid == request.auth.uid
+            && !(existing().status in ['Completed', 'Cancelled', 'No-show'])
+            && (
+              // Action 1: Cancel token
+              (
+                incoming().status == 'Cancelled'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              ) ||
+              // Action 2: One-time Defer (move back 3 positions)
+              (
+                existing().status == 'Waiting'
+                && existing().deferUsed == false
+                && incoming().status == 'Waiting'
+                && incoming().deferUsed == true
+                && incoming().priorityOrder > existing().priorityOrder
+                && incoming().diff(existing()).affectedKeys().hasOnly(['deferUsed', 'priorityOrder', 'updatedAt'])
+              ) ||
+              // Action 3: Ready to Return from On hold
+              (
+                existing().status == 'On hold'
+                && incoming().status == 'Returning'
+                && incoming().lane == 'returning'
+                && (!('correctionDeadline' in existing()) || existing().correctionDeadline == null || request.time <= existing().correctionDeadline)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lane', 'priorityOrder', 'updatedAt'])
+              ) ||
+              // Action 4: At Another Counter (server-verified simultaneous Called token)
+              (
+                existing().status == 'Called'
+                && incoming().status == 'Carried-over'
+                && incoming().isCarriedOver == true
+                && 'conflictVerifiedTokenId' in incoming()
+                && incoming().conflictVerifiedTokenId is string
+                && incoming().conflictVerifiedTokenId != tokenId
+                && exists(/databases/$(database)/documents/tokens/$(incoming().conflictVerifiedTokenId))
+                && get(/databases/$(database)/documents/tokens/$(incoming().conflictVerifiedTokenId)).data.studentUid == request.auth.uid
+                && get(/databases/$(database)/documents/tokens/$(incoming().conflictVerifiedTokenId)).data.status == 'Called'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'isCarriedOver', 'carriedOverFromDate', 'carryOverExpiresAt',
+                  'conflictVerifiedTokenId', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(tokenId);
+    }
+
+    // Student In-App Notifications
+    match /notifications/{notifId} {
+      allow get: if isVerifiedUser()
+        && isValidId(notifId)
+        && (existing().recipientUid == request.auth.uid || isSuperAdmin());
+      allow list: if isVerifiedUser()
+        && (existing().recipientUid == request.auth.uid || isSuperAdmin());
+      allow create: if isValidId(notifId)
+        && isValidNotification(incoming(), notifId)
+        && incoming().createdAt == request.time
+        && (
+          isSuperAdmin() ||
+          isAssignedStaff(incoming().serviceId) ||
+          (isVerifiedUser() && incoming().recipientUid == request.auth.uid)
+        );
+      allow update: if isValidId(notifId)
+        && isValidNotification(incoming(), notifId)
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().createdAt == existing().createdAt
+        && isOwner(existing().recipientUid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isSuperAdmin() && isValidId(notifId);
+    }
+
+    // Immutable Admin Audit Log
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && (
+        isSuperAdmin() ||
+        (isStaffMember() && (existing().serviceId in staffMemberDoc().data.serviceIds))
+      );
+      allow list: if isSuperAdmin() || (isStaffMember() && (existing().serviceId in staffMemberDoc().data.serviceIds));
+      allow create: if isValidId(logId)
+        && isValidAuditLog(incoming(), logId)
+        && (
+          (isSuperAdmin() && incoming().actorRole == 'super_admin') ||
+          (isAssignedStaff(incoming().serviceId) && incoming().actorRole == 'staff')
+        );
+      allow update, delete: if false;
+    }
+
+    // Staff Single-Step Undo Snapshots
+    match /staffUndo/{serviceId} {
+      allow get: if isValidId(serviceId) && (isSuperAdmin() || isAssignedStaff(serviceId));
+      allow list: if false;
+      allow create, update: if isValidId(serviceId)
+        && isValidStaffUndo(incoming(), serviceId)
+        && (isSuperAdmin() || isAssignedStaff(serviceId));
+      allow delete: if isValidId(serviceId) && (isSuperAdmin() || isAssignedStaff(serviceId));
+    }
+  }
+}
